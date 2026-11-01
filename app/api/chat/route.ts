@@ -1,7 +1,8 @@
 import { AnthropicBedrock } from "@anthropic-ai/bedrock-sdk";
-import { computerExecute, bashExecute, resolution } from "@/lib/sandbox/tool";
+import { computerExecute, bashExecute } from "@/lib/sandbox/tool";
+import { resolution } from "@/lib/sandbox/config";
 import type { UIMessage } from "ai";
-import { checkLimit, ipFrom, verifySandbox } from "@/lib/guard";
+import { checkRunLimit, ipFrom, readSandboxToken } from "@/lib/guard";
 
 export const maxDuration = 300;
 
@@ -159,6 +160,7 @@ export async function POST(req: Request) {
 
   const rawMessages = body.messages ?? [];
   const sandboxId = body.sandboxId;
+  const tok = readSandboxToken(body.sandboxToken, sandboxId);
 
   if (rawMessages.length === 0) {
     return fail("No messages provided", 400);
@@ -166,7 +168,7 @@ export async function POST(req: Request) {
   if (!sandboxId) {
     return fail("No desktop started. Send your message again.", 400);
   }
-  if (!verifySandbox(body.sandboxToken, sandboxId)) {
+  if (!tok) {
     return fail("Desktop session expired. Click New desktop.", 403);
   }
   if (rawMessages.length > MAX_MESSAGES) {
@@ -182,7 +184,7 @@ export async function POST(req: Request) {
   }
 
   // Rate limit last, so invalid requests don't use up someone's daily runs.
-  const gate = await checkLimit("runs", ipFrom(req.headers));
+  const gate = await checkRunLimit(ipFrom(req.headers), tok.vip === true);
   if (!gate.ok) {
     return fail(gate.error, 429);
   }
