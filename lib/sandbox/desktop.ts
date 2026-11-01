@@ -63,7 +63,7 @@ export const getDesktop = async (id?: string, opts?: GetDesktopOptions) => {
     try {
         sandbox = await Sandbox.create({
             source: { type: "snapshot", snapshotId: process.env.SANDBOX_SNAPSHOT_ID },
-            timeout: 300000,
+            timeout: 600_000,
             ports: [NOVNC_PORT],
         });
 

@@ -3,8 +3,10 @@
 import { PreviewMessage } from "@/components/message";
 import { getDesktopURL } from "@/lib/sandbox/utils";
 import { useScrollToBottom } from "@/lib/use-scroll-to-bottom";
+import { useMediaQuery } from "@/lib/use-media-query";
 import { useChat } from "@ai-sdk/react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { MessageSquare, Monitor } from "lucide-react";
 import { Input } from "@/components/input";
 import { Button } from "@/components/ui/button";
 import { toast } from "sonner";
@@ -42,7 +44,11 @@ function showError(message: string, withDemoLink: boolean) {
   });
 }
 
-const LIMIT_PATTERN = /limit|capacity|too many|unavailable|expired/i;
+const LIMIT_PATTERN = /limit|capacity|too many|unavailable/i;
+
+// Must stay below the session token lifetime (9 min in lib/guard.ts)
+// and the sandbox timeout (10 min in lib/sandbox/desktop.ts).
+const DESKTOP_LIFETIME_MS = 8.5 * 60 * 1000;
 
 export default function Chat() {
   const [desktopContainerRef, desktopEndRef] = useScrollToBottom();
@@ -51,6 +57,10 @@ export default function Chat() {
   const [streamUrl, setStreamUrl] = useState<string | null>(null);
   const [sandboxId, setSandboxId] = useState<string | null>(null);
   const [selectedToolCall, setSelectedToolCall] = useState<ToolCall | null>(null);
+  const [mobileTab, setMobileTab] = useState<"chat" | "desktop">("chat");
+
+  // xl = 1280px. null on the first render, then true or false.
+  const isDesktop = useMediaQuery("(min-width: 1280px)");
 
   // Private invite code from ?access=..., kept only for this tab.
   const accessRef = useRef<string | undefined>(undefined);
@@ -64,8 +74,10 @@ export default function Chat() {
     accessRef.current = sessionStorage.getItem("vessel-access") ?? undefined;
   }, []);
 
+  // Selecting a tool call on a phone jumps to the Desktop tab, where the details are.
   const onToolCallSelect = useCallback((toolCall: ToolCall) => {
     setSelectedToolCall(toolCall);
+    setMobileTab("desktop");
   }, []);
 
   const { addEvent, clearEvents } = useEventStore();
@@ -114,7 +126,11 @@ export default function Chat() {
       });
 
       if (activeSessionId) {
-        const currentMessages = messagesRef.current;
+        // The ref updates one render late, so add the finished message explicitly.
+        const currentMessages = [
+          ...messagesRef.current.filter((m) => m.id !== message.id),
+          message,
+        ];
         const session = useChatStore.getState().sessions.find((s) => s.id === activeSessionId);
         const isFirstExchange = currentMessages.length <= 2;
         const firstUserMsg = currentMessages.find((m) => m.role === "user");
@@ -141,9 +157,13 @@ export default function Chat() {
 
   // One desktop start at a time, even if the user double-clicks.
   const deskPromise = useRef<Promise<{ id: string; token: string } | null> | null>(null);
+  const expiresAtRef = useRef(0);
 
   const ensureDesktop = (force = false) => {
-    if (!force && sandboxId && sandboxToken) {
+    // A desktop older than its session is gone, so start a fresh one automatically.
+    const forceNew = force || Date.now() >= expiresAtRef.current;
+
+    if (!forceNew && sandboxId && sandboxToken) {
       return Promise.resolve({ id: sandboxId, token: sandboxToken });
     }
     if (deskPromise.current) return deskPromise.current;
@@ -152,13 +172,14 @@ export default function Chat() {
       setIsInitializing(true);
       try {
         const res = await getDesktopURL(
-          force ? undefined : sandboxId ?? undefined,
+          forceNew ? undefined : sandboxId ?? undefined,
           accessRef.current,
         );
         if (!res.ok) {
           showError(res.error, LIMIT_PATTERN.test(res.error));
           return null;
         }
+        expiresAtRef.current = Date.now() + DESKTOP_LIFETIME_MS;
         setStreamUrl(res.streamUrl);
         setSandboxId(res.id);
         setSandboxToken(res.token);
@@ -187,6 +208,17 @@ export default function Chat() {
     const desk = await ensureDesktop();
     if (!desk) return;
     handleSubmit(e, { body: { sandboxId: desk.id, sandboxToken: desk.token } });
+  };
+
+  const submitPrompt = async (prompt: string) => {
+    if (isInitializing) return;
+    useEventStore.getState().clearEvents();
+    const desk = await ensureDesktop();
+    if (!desk) return;
+    append(
+      { role: "user", content: prompt },
+      { body: { sandboxId: desk.id, sandboxToken: desk.token } },
+    );
   };
 
   // Sync messages when active session changes
@@ -276,153 +308,192 @@ export default function Chat() {
     }
   }, []);
 
-  return (
-    <div className="flex h-dvh bg-black">
-      {/* Session Sidebar */}
-      <SessionSidebar />
+  const handleDebugSelect = (event: { type: string; payload: Record<string, unknown> }) => {
+    if (event.type === "computer") {
+      onToolCallSelect({
+        type: "computer",
+        action: (event.payload.action as ComputerToolCall["action"]) ?? "screenshot",
+        coordinate: event.payload.coordinate as [number, number] | undefined,
+        text: event.payload.text as string | undefined,
+      });
+    } else if (event.type === "bash") {
+      onToolCallSelect({
+        type: "bash",
+        command: (event.payload.command as string) ?? "",
+      });
+    }
+  };
 
-      {/* Main resizable area (z-0 so sidebar toggle isn't covered along the seam) */}
-      <div className="relative z-0 flex-1 hidden xl:flex">
-        <ResizablePanelGroup direction="horizontal" className="h-full">
-          {/* LEFT PANEL: Chat + Debug */}
-          <ResizablePanel defaultSize={35} minSize={25} className="flex flex-col bg-[#0a0a0a]">
-            <ChatHeader
-              sessionName={activeSession?.name}
-              status={status}
-              isInitializing={isInitializing}
-            />
+  // ---- Shared pieces: each is rendered in exactly one layout at a time ----
 
-            {/* Messages */}
-            <div
-              className="flex-1 overflow-y-auto px-4 py-4 space-y-4 min-h-0"
-              ref={desktopContainerRef}
-            >
-              {messages.map((message, i) => (
-                <PreviewMessage
-                  message={message}
-                  key={message.id}
-                  isLoading={isLoading}
-                  status={status}
-                  isLatestMessage={i === messages.length - 1}
-                  onToolCallSelect={setSelectedToolCall}
-                />
-              ))}
-              <div ref={desktopEndRef} className="pb-2" />
-            </div>
+  const chatColumn = (
+    <>
+      <ChatHeader
+        sessionName={activeSession?.name}
+        status={status}
+        isInitializing={isInitializing}
+      />
 
-            {messages.length === 0 && (
-              <PromptSuggestions
-                disabled={isInitializing}
-                submitPrompt={async (prompt: string) => {
-                  const desk = await ensureDesktop();
-                  if (!desk) return;
-                  append(
-                    { role: "user", content: prompt },
-                    { body: { sandboxId: desk.id, sandboxToken: desk.token } },
-                  );
-                }}
-              />
-            )}
-
-            {/* Input */}
-            <div className="border-t border-[#1a1a1a] bg-[#0a0a0a] p-4 shrink-0">
-              <form onSubmit={handleSubmitWithClear}>
-                <Input
-                  handleInputChange={handleInputChange}
-                  input={input}
-                  isInitializing={isInitializing}
-                  isLoading={isLoading}
-                  status={status}
-                  stop={stop}
-                />
-              </form>
-            </div>
-
-            <DebugPanel
-              onSelectEvent={(event) => {
-                if (event.type === "computer") {
-                  setSelectedToolCall({
-                    type: "computer",
-                    action: (event.payload.action as ComputerToolCall["action"]) ?? "screenshot",
-                    coordinate: event.payload.coordinate as [number, number] | undefined,
-                    text: event.payload.text as string | undefined,
-                  });
-                } else if (event.type === "bash") {
-                  setSelectedToolCall({
-                    type: "bash",
-                    command: (event.payload.command as string) ?? "",
-                  });
-                }
-              }}
-            />
-          </ResizablePanel>
-
-          <ResizableHandle className="bg-[#1a1a1a] hover:bg-[#2563eb] transition-colors w-0.5" />
-
-          {/* RIGHT PANEL: VNC + Tool Call Details */}
-          <ResizablePanel defaultSize={65} minSize={40} className="flex flex-col bg-black">
-            {/* VNC Viewer */}
-            <div className="flex-1 relative min-h-0">
-              {streamUrl ? (
-                <VNCViewer streamUrl={streamUrl} isInitializing={isInitializing} />
-              ) : (
-                <div className="flex h-full items-center justify-center text-sm text-[#71717a]">
-                  {isInitializing
-                    ? "Starting your desktop…"
-                    : "Your desktop starts when you send your first message."}
-                </div>
-              )}
-              <Button
-                onClick={refreshDesktop}
-                className="absolute top-3 right-3 bg-black/60 hover:bg-[#2563eb] border border-[#1a1a1a] hover:border-[#2563eb] text-white px-3 py-1.5 rounded-md text-xs z-10 transition-all"
-                disabled={isInitializing || isLoading}
-                title={isLoading ? "Wait for the current run to finish" : undefined}
-              >
-                {isInitializing ? "Initializing..." : "New desktop"}
-              </Button>
-            </div>
-
-            {/* Tool Call Details */}
-            <div className="h-48 border-t border-[#1a1a1a] shrink-0">
-              <ToolCallDetails toolCall={selectedToolCall} />
-            </div>
-          </ResizablePanel>
-        </ResizablePanelGroup>
+      <div
+        className="flex-1 overflow-y-auto px-4 py-4 space-y-4 min-h-0"
+        ref={desktopContainerRef}
+      >
+        {messages.map((message, i) => (
+          <PreviewMessage
+            message={message}
+            key={message.id}
+            isLoading={isLoading}
+            status={status}
+            isLatestMessage={i === messages.length - 1}
+            onToolCallSelect={onToolCallSelect}
+          />
+        ))}
+        <div ref={desktopEndRef} className="pb-2" />
       </div>
 
-      {/* Mobile View */}
-      <div className="flex-1 xl:hidden flex flex-col bg-[#0a0a0a]">
-        <div className="px-4 py-3 border-b border-[#1a1a1a] flex items-center justify-between">
-          <ChatHeader
-            sessionName={activeSession?.name}
-            status={status}
+      {messages.length === 0 && (
+        <PromptSuggestions disabled={isInitializing} submitPrompt={submitPrompt} />
+      )}
+
+      <div className="border-t border-[#1a1a1a] bg-[#0a0a0a] p-4 shrink-0">
+        <form onSubmit={handleSubmitWithClear}>
+          <Input
+            handleInputChange={handleInputChange}
+            input={input}
             isInitializing={isInitializing}
+            isLoading={isLoading}
+            status={status}
+            stop={stop}
           />
-          <span className="text-xs text-[#71717a]">Mobile Mode</span>
+        </form>
+      </div>
+
+      <DebugPanel onSelectEvent={handleDebugSelect} />
+    </>
+  );
+
+  const desktopPane = (detailsHeight: string) => (
+    <>
+      <div className="flex-1 relative min-h-0">
+        {streamUrl ? (
+          <VNCViewer streamUrl={streamUrl} isInitializing={isInitializing} />
+        ) : (
+          <div className="flex h-full items-center justify-center px-6 text-center text-sm text-[#71717a]">
+            {isInitializing
+              ? "Starting your desktop…"
+              : "Your desktop starts when you send your first message."}
+          </div>
+        )}
+        <Button
+          onClick={refreshDesktop}
+          className="absolute top-3 right-3 bg-black/60 hover:bg-[#2563eb] border border-[#1a1a1a] hover:border-[#2563eb] text-white px-3 py-1.5 rounded-md text-xs z-10 transition-all"
+          disabled={isInitializing || isLoading}
+          title={isLoading ? "Wait for the current run to finish" : undefined}
+        >
+          {isInitializing ? "Initializing..." : "New desktop"}
+        </Button>
+      </div>
+
+      <div className={`${detailsHeight} border-t border-[#1a1a1a] shrink-0`}>
+        <ToolCallDetails toolCall={selectedToolCall} />
+      </div>
+    </>
+  );
+
+  // Avoid a desktop/mobile flash and a hydration mismatch before the query resolves.
+  if (isDesktop === null) {
+    return <div className="h-dvh bg-black" />;
+  }
+
+  // ---- Desktop layout ----
+  if (isDesktop) {
+    return (
+      <div className="flex h-dvh bg-black">
+        <SessionSidebar />
+        <div className="relative z-0 flex-1 flex">
+          <ResizablePanelGroup direction="horizontal" className="h-full">
+            <ResizablePanel defaultSize={35} minSize={25} className="flex flex-col bg-[#0a0a0a]">
+              {chatColumn}
+            </ResizablePanel>
+
+            <ResizableHandle className="bg-[#1a1a1a] hover:bg-[#2563eb] transition-colors w-0.5" />
+
+            <ResizablePanel defaultSize={65} minSize={40} className="flex flex-col bg-black">
+              {desktopPane("h-48")}
+            </ResizablePanel>
+          </ResizablePanelGroup>
         </div>
-        <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4">
-          {messages.map((message, i) => (
-            <PreviewMessage
-              message={message}
-              key={message.id}
-              isLoading={isLoading}
-              status={status}
-              isLatestMessage={i === messages.length - 1}
-              onToolCallSelect={onToolCallSelect}
-            />
-          ))}
+      </div>
+    );
+  }
+
+  // ---- Phone and tablet layout: Chat | Desktop tabs ----
+  const tabClass = (active: boolean) =>
+    `flex flex-1 items-center justify-center gap-2 py-2.5 text-sm font-medium transition-colors border-b-2 focus-visible:outline-2 focus-visible:outline-[#2563eb] ${
+      active
+        ? "border-[#2563eb] text-white"
+        : "border-transparent text-[#71717a] hover:text-white"
+    }`;
+
+  return (
+    <div className="flex h-dvh bg-black">
+      <SessionSidebar />
+
+      <div className="flex min-w-0 flex-1 flex-col bg-[#0a0a0a]">
+        <div
+          role="tablist"
+          aria-label="Chat or desktop"
+          className="flex shrink-0 border-b border-[#1a1a1a]"
+        >
+          <button
+            type="button"
+            role="tab"
+            id="tab-chat"
+            aria-selected={mobileTab === "chat"}
+            aria-controls="panel-chat"
+            onClick={() => setMobileTab("chat")}
+            className={tabClass(mobileTab === "chat")}
+          >
+            <MessageSquare className="size-4" aria-hidden />
+            Chat
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id="tab-desktop"
+            aria-selected={mobileTab === "desktop"}
+            aria-controls="panel-desktop"
+            onClick={() => setMobileTab("desktop")}
+            className={tabClass(mobileTab === "desktop")}
+          >
+            <Monitor className="size-4" aria-hidden />
+            Desktop
+            {isLoading && mobileTab !== "desktop" && (
+              <span
+                className="size-2 rounded-full bg-[#2563eb] animate-pulse"
+                aria-label="The agent is working"
+              />
+            )}
+          </button>
         </div>
-        <div className="border-t border-[#1a1a1a] p-4">
-          <form onSubmit={handleSubmitWithClear}>
-            <Input
-              handleInputChange={handleInputChange}
-              input={input}
-              isInitializing={isInitializing}
-              isLoading={isLoading}
-              status={status}
-              stop={stop}
-            />
-          </form>
+
+        <div
+          role="tabpanel"
+          id="panel-chat"
+          aria-labelledby="tab-chat"
+          className={mobileTab === "chat" ? "flex min-h-0 flex-1 flex-col" : "hidden"}
+        >
+          {chatColumn}
+        </div>
+
+        {/* Hidden, not unmounted, so the VNC connection survives tab switches. */}
+        <div
+          role="tabpanel"
+          id="panel-desktop"
+          aria-labelledby="tab-desktop"
+          className={mobileTab === "desktop" ? "flex min-h-0 flex-1 flex-col bg-black" : "hidden"}
+        >
+          {desktopPane("h-40")}
         </div>
       </div>
     </div>

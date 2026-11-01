@@ -1,13 +1,20 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { Ratelimit } from "@upstash/ratelimit";
 import { Redis } from "@upstash/redis";
 
-const TOKEN_TTL_MS = 10 * 60 * 1000;
+const TOKEN_TTL_MS = 9 * 60 * 1000;
 
 function secret() {
   const s = process.env.DEMO_SECRET;
-  if (!s || s.length < 16) throw new Error("DEMO_SECRET is missing or too short");
+  if (!s) throw new Error("DEMO_SECRET is missing");
+  if (s.length < 16) throw new Error(`DEMO_SECRET is too short (${s.length} chars)`);
   return s;
+}
+
+// Call before any sandbox is created, so a misconfigured deployment fails
+// without starting (or leaking) a VM.
+export function assertGuardConfigured() {
+  secret();
 }
 
 type TokenPayload = { id: string; exp: number; vip?: boolean };
@@ -28,16 +35,18 @@ export function readSandboxToken(
   if (!token || !sandboxId) return null;
   const [payload, sig] = token.split(".");
   if (!payload || !sig) return null;
-  const expected = createHmac("sha256", secret()).update(payload).digest("base64url");
-  const a = Buffer.from(sig);
-  const b = Buffer.from(expected);
-  if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
   try {
+    const expected = createHmac("sha256", secret()).update(payload).digest("base64url");
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !timingSafeEqual(a, b)) return null;
     const data = JSON.parse(Buffer.from(payload, "base64url").toString()) as TokenPayload;
     return data.id === sandboxId && typeof data.exp === "number" && data.exp > Date.now()
       ? data
       : null;
-  } catch {
+  } catch (e) {
+    // A misconfigured secret or a malformed token must reject the request, not crash the route.
+    console.error("[guard] token check failed:", e instanceof Error ? e.message : e);
     return null;
   }
 }
@@ -47,7 +56,7 @@ export const verifySandbox = (token: string | undefined, sandboxId: string | und
 
 // Private invite links: DEMO_ACCESS_CODES="code-one,code-two"
 export function isVipCode(code?: string) {
-  if (!code) return false;
+  if (!code || code.length > 200) return false;
   const codes = (process.env.DEMO_ACCESS_CODES ?? "")
     .split(",")
     .map((s) => s.trim())
@@ -89,6 +98,9 @@ export function ipFrom(h: Headers) {
   return h.get("x-real-ip") ?? h.get("x-forwarded-for")?.split(",")[0]?.trim() ?? "unknown";
 }
 
+// Store a hash, never the raw IP address.
+const who = (ip: string) => createHash("sha256").update(ip).digest("hex").slice(0, 24);
+
 type Gate = { ok: true } | { ok: false; error: string };
 
 const unavailable = {
@@ -108,7 +120,7 @@ export async function takeSandboxSlot(
     console.error("[guard] Redis env vars are missing");
     return process.env.NODE_ENV === "production" ? unavailable : { ok: true, refund: noop };
   }
-  const key = `vessel:sbx:${ip}`;
+  const key = `vessel:sbx:${who(ip)}`;
   try {
     const n = await redis.incr(key);
     if (n === 1 || (await redis.ttl(key)) < 0) await redis.expire(key, 3600);
@@ -138,7 +150,7 @@ export async function checkRunLimit(ip: string, vip: boolean): Promise<Gate> {
   }
   try {
     if (!vip) {
-      const personal = await limiters.runs.limit(ip);
+      const personal = await limiters.runs.limit(who(ip));
       if (!personal.success) {
         return {
           ok: false,
