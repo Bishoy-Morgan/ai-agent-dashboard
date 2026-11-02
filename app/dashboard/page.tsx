@@ -324,8 +324,6 @@ export default function Chat() {
     }
   };
 
-  // ---- Shared pieces: each is rendered in exactly one layout at a time ----
-
   const chatColumn = (
     <>
       <ChatHeader
